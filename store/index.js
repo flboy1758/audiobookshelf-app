@@ -6,6 +6,7 @@ export const state = () => ({
   deviceData: null,
   currentPlaybackSession: null,
   playerIsPlaying: false,
+  playerIsLoading: false,
   playerIsFullscreen: false,
   playerIsStartingPlayback: false, // When pressing play before native play response
   playerStartingPlaybackMediaId: null,
@@ -151,6 +152,9 @@ export const mutations = {
   },
   setPlayerPlaying(state, val) {
     state.playerIsPlaying = val
+  },
+  setPlayerLoading(state, val) {
+    state.playerIsLoading = val
   },
   setPlayerFullscreen(state, val) {
     state.playerIsFullscreen = val

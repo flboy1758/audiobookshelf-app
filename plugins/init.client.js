@@ -304,12 +304,13 @@ export default ({ store, app }, inject) => {
       eventBus.$emit('close-modal')
       return
     }
-    if (store.state.showReader) {
-      eventBus.$emit('close-ebook')
-      return
-    }
+    // The fullscreen player is shown on top of the reader
     if (store.state.playerIsFullscreen) {
       eventBus.$emit('minimize-player')
+      return
+    }
+    if (store.state.showReader) {
+      eventBus.$emit('close-ebook')
       return
     }
     if (!canGoBack) {

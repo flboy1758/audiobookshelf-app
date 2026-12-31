@@ -59,7 +59,13 @@ class DownloadItemManager(
   }
 
   interface InternalProgressCallback {
-    fun onSizeResolved(totalBytes: Long)
+    /**
+     * Called before any data is written.
+     *
+     * @param totalBytes size of the whole file, or null if the server did not send it
+     * @return false to stop the download without reporting a result
+     */
+    fun onSizeResolved(totalBytes: Long?): Boolean
     fun onProgress(totalBytesWritten: Long, progress: Long)
     fun onComplete(failed: Boolean)
     fun onAuthError()
@@ -233,15 +239,17 @@ class DownloadItemManager(
         } else if (part.fileSize <= 0L && currentDownloadItemParts.any { it.fileSize <= 0L }) {
           leaveQueued(item, part)
         } else if (tryReserve(part)) startDownload(item, part)
-        else {
-          part.waitingForSpace = true
-          part.lastUpdateTime = System.currentTimeMillis()
-          persist(item)
-          clientEventEmitter.onDownloadItemPartUpdate(part)
-        }
+        else waitForSpace(item, part)
       }
     }
     if (hasWork()) startWatchingDownloads() else notifyQueueChanged()
+  }
+
+  private fun waitForSpace(item: DownloadItem, part: DownloadItemPart) {
+    part.waitingForSpace = true
+    part.lastUpdateTime = System.currentTimeMillis()
+    persist(item)
+    clientEventEmitter.onDownloadItemPartUpdate(part)
   }
 
   private fun startDownload(item: DownloadItem, part: DownloadItemPart) {
@@ -264,20 +272,8 @@ class DownloadItemManager(
                             stagingFile,
                             part.fileSize,
                             object : InternalProgressCallback {
-                              override fun onSizeResolved(totalBytes: Long) {
-                                synchronized(this@DownloadItemManager) {
-                                  if (part !in currentDownloadItemParts || totalBytes < 0L) return
-                                  if (part.fileSize == totalBytes) return
-                                  AbsLogger.info(
-                                          tag,
-                                          "Using server size $totalBytes instead of metadata size ${part.fileSize} for ${part.filename}"
-                                  )
-                                  part.fileSize = totalBytes
-                                  part.lastUpdateTime = System.currentTimeMillis()
-                                  persist(item, force = true)
-                                  clientEventEmitter.onDownloadItemPartUpdate(part)
-                                }
-                              }
+                              override fun onSizeResolved(totalBytes: Long?): Boolean =
+                                      handleSizeResolved(item, part, totalBytes)
 
                               override fun onProgress(totalBytesWritten: Long, progress: Long) {
                                 synchronized(this@DownloadItemManager) {
@@ -313,6 +309,39 @@ class DownloadItemManager(
     if (part in currentDownloadItemParts && !part.completed && !part.failed) {
       activeCalls[part.id] = handle
     }
+  }
+
+  /**
+   * Corrects the reserved space to what the server sends, which can differ from the metadata size.
+   *
+   * @return false if the part does not fit. It is queued again and starts when there is enough space.
+   */
+  @Synchronized
+  private fun handleSizeResolved(
+          item: DownloadItem,
+          part: DownloadItemPart,
+          totalBytes: Long?
+  ): Boolean {
+    if (part !in currentDownloadItemParts) return false
+    part.serverSizeResolved = true
+    if (totalBytes != null && part.fileSize != totalBytes) {
+      AbsLogger.info(
+              tag,
+              "Using server size $totalBytes instead of metadata size ${part.fileSize} for ${part.filename}"
+      )
+      part.fileSize = totalBytes
+      part.lastUpdateTime = System.currentTimeMillis()
+      persist(item, force = true)
+      clientEventEmitter.onDownloadItemPartUpdate(part)
+    }
+    if (tryReserve(part)) return true
+
+    AbsLogger.info(tag, "Waiting for space for ${part.filename} (${part.fileSize} bytes)")
+    removeActivePart(part)
+    reservations.remove(part.destinationPath)
+    part.downloadId = null
+    waitForSpace(item, part)
+    return false
   }
 
   @Synchronized
@@ -597,17 +626,36 @@ class DownloadItemManager(
     }
   }
 
+  /** Reserves the space a part needs, or adjusts its reservation once the server size is known. */
   private fun tryReserve(part: DownloadItemPart): Boolean {
     val staging = File(part.destinationPath)
     staging.parentFile?.mkdirs()
-    val expectedSize = if (part.fileSize > 0L) part.fileSize else UNKNOWN_PART_RESERVATION_BYTES
+    val expectedSize =
+            when {
+              part.fileSize <= 0L -> UNKNOWN_PART_RESERVATION_BYTES
+              // The metadata size includes audio that the server may leave out. Reserve a part of it until
+              // the server responds with the real size, which is before anything is written.
+              !part.serverSizeResolved &&
+                      part.serverPath.endsWith(DownloadItemPart.NO_OVERLAY_AUDIO_QUERY) ->
+                      minOf(part.fileSize, UNKNOWN_PART_RESERVATION_BYTES)
+              else -> part.fileSize
+            }
     val remaining =
             (expectedSize - (staging.takeIf(File::exists)?.length() ?: 0L)).coerceAtLeast(0L)
     val required = if (part.isInternalStorage) remaining else remaining + expectedSize
+    val currentReservation = reservations[part.destinationPath]
+    if (currentReservation != null && required <= currentReservation) {
+      reservations[part.destinationPath] = required
+      return true
+    }
     val key = storageKey(staging)
     val fs = statFsFor(staging)
     val headroom = max(MIN_FREE_SPACE_BYTES, fs.totalBytes / 20L)
-    val alreadyReserved = reservations.filterKeys { storageKey(File(it)) == key }.values.sum()
+    val alreadyReserved =
+            reservations
+                    .filterKeys { it != part.destinationPath && storageKey(File(it)) == key }
+                    .values
+                    .sum()
     if (fs.availableBytes - alreadyReserved < required + headroom) return false
     reservations[part.destinationPath] = required
     return true
@@ -749,6 +797,7 @@ class DownloadItemManager(
     part.authRetryCount = 0
     part.waitingForSpace = false
     part.reusedExistingFile = false
+    part.serverSizeResolved = false
     return true
   }
 

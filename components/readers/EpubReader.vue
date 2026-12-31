@@ -7,11 +7,24 @@
       <div class="flex-grow" />
       <p class="text-xs">{{ progress }}%</p>
     </div>
+
+    <button v-if="canReturnToSpokenText" type="button" class="fixed left-0 right-0 mx-auto w-max max-w-[90vw] z-20 flex items-center rounded-full px-4 py-2 bg-primary text-fg border border-border shadow-lg" :style="{ bottom: isPlayerOpen ? '160px' : '40px' }" @touchstart.stop @touchend.stop @click.stop="returnToSpokenText">
+      <span class="material-symbols text-xl mr-2">my_location</span>
+      <span class="text-sm truncate">{{ $strings.ButtonReturnToSpokenText }}</span>
+    </button>
   </div>
 </template>
 
 <script>
 import ePub from 'epubjs'
+import { AbsAudioPlayer } from '@/plugins/capacitor'
+import { loadOverlayClips, buildReadAlongTimeline } from '@/utils/readAlongTimeline'
+import { ReadAlongController } from '@/utils/readAlongController'
+import { getReadAlongHighlightRules } from '@/utils/readAlongHighlight'
+
+const READ_ALONG_UPDATE_MS = 200
+// Seconds added when seeking to a sentence. Players can round the time down, which would land in the previous sentence
+const SEEK_MARGIN = 0.01
 
 export default {
   props: {
@@ -35,12 +48,15 @@ export default {
       currentLocationCfi: null,
       inittingDisplay: true,
       isRefreshingUI: false,
+      isReadAlongAvailable: false,
+      isFollowingAudio: true,
       ereaderSettings: {
         theme: 'dark',
         font: 'serif',
         fontScale: 100,
         lineSpacing: 115,
-        textStroke: 0
+        textStroke: 0,
+        readAlongHighlight: true
       }
     }
   },
@@ -72,6 +88,23 @@ export default {
     },
     isPlayerOpen() {
       return this.$store.getters['getIsPlayerOpen']
+    },
+    /**
+     * The audio of this book is open in the player, downloaded or from the server
+     */
+    isInPlayer() {
+      const session = this.$store.state.currentPlaybackSession
+      if (!session || session.episodeId || session.localEpisodeId) return false
+      return (!!this.serverLibraryItemId && session.libraryItemId === this.serverLibraryItemId) || (!!this.localLibraryItemId && session.localLibraryItem?.id === this.localLibraryItemId)
+    },
+    /**
+     * A double tap can move the audio. Reader.vue uses this to know if it should wait for a second tap
+     */
+    canJumpToSentence() {
+      return this.isReadAlongAvailable && this.isInPlayer
+    },
+    canReturnToSpokenText() {
+      return this.isReadAlongAvailable && this.isInPlayer && !this.isFollowingAudio
     },
     readerHeightOffset() {
       return this.isPlayerOpen ? 204 : 104
@@ -115,13 +148,22 @@ export default {
       return {
         '*': {
           color: `${fontColor}!important`,
-          'background-color': `${backgroundColor}!important`,
+          // A solid color here would cover the bottom of the letters on the line above
+          'background-color': 'transparent!important',
           'line-height': this.ereaderSettings.lineSpacing + '%!important',
           '-webkit-text-stroke': this.ereaderSettings.textStroke / 100 + 'px ' + fontColor + '!important'
         },
+        'html, body': {
+          'background-color': `${backgroundColor}!important`
+        },
         a: {
           color: `${fontColor}!important`
-        }
+        },
+        ...getReadAlongHighlightRules({
+          isEnabled: this.ereaderSettings.readAlongHighlight,
+          isDark: isDark || isBlack,
+          lineSpacing: this.ereaderSettings.lineSpacing
+        })
       }
     }
   },
@@ -139,16 +181,115 @@ export default {
       this.rendition.spread(settings.spread || 'auto')
     },
     goToChapter(href) {
+      this.readAlong?.userNavigated()
       return this.rendition?.display(href)
     },
     prev() {
       if (this.rendition) {
+        this.readAlong?.userNavigated()
         this.rendition.prev()
       }
     },
     next() {
       if (this.rendition) {
+        this.readAlong?.userNavigated()
         this.rendition.next()
+      }
+    },
+    /**
+     * Highlight the text the audio player is speaking, for EPUBs with media overlays that match the audio of the book.
+     * This only reads the time of the player, so opening or closing the reader never affects playback.
+     */
+    async initReadAlong() {
+      try {
+        const clips = await loadOverlayClips(this.book)
+        if (!clips.length || this._isDestroyed) return
+
+        const timeline = buildReadAlongTimeline(clips, this.libraryItem.media) || buildReadAlongTimeline(clips, await this.fetchServerMedia())
+        if (this._isDestroyed) return
+        if (!timeline) {
+          if (this.libraryItem.media.tracks?.length) this.$toast.warning(this.$strings.ToastReadAlongAudioMismatch)
+          return
+        }
+
+        // Not reactive because Vue would walk through every sentence of the book
+        this.readAlong = new ReadAlongController(this.rendition, timeline, (isFollowing) => {
+          this.isFollowingAudio = isFollowing
+        })
+        this.isReadAlongAvailable = true
+        this.$emit('read-along-available')
+        this.readAlongInterval = setInterval(this.updateReadAlong, READ_ALONG_UPDATE_MS)
+      } catch (error) {
+        // The book can still be read normally
+        console.error('[EpubReader] Failed to load read along data', error)
+      }
+    },
+    /**
+     * Get the media of this book from the server. It includes the chapters of each audio file, which the native apps do not store
+     *
+     * @returns {Promise<Object|null>}
+     */
+    async fetchServerMedia() {
+      if (!this.serverLibraryItemId) return null
+      const libraryItem = await this.$nativeHttp.get(`/api/items/${this.serverLibraryItemId}?expanded=1`, { connectTimeout: 7000 }).catch((error) => {
+        console.error('[EpubReader] Failed to get library item', error)
+        return null
+      })
+      return libraryItem?.media || null
+    },
+    async updateReadAlong() {
+      if (this.isUpdatingReadAlong || document.hidden) return
+      this.isUpdatingReadAlong = true
+      try {
+        let time = null
+        if (this.isInPlayer) {
+          // The position is not known until the player has loaded
+          if (this.$store.state.playerIsLoading) return
+          time = (await AbsAudioPlayer.getCurrentTime()).value
+        }
+        if (!this._isDestroyed) this.readAlong.update(time)
+      } catch (error) {
+        console.error('[EpubReader] Failed to update read along', error)
+      } finally {
+        this.isUpdatingReadAlong = false
+      }
+    },
+    returnToSpokenText() {
+      this.readAlong?.follow()
+    },
+    /**
+     * Move the audio to a sentence. It stays paused if it is paused.
+     *
+     * @param {Element} target - element in the page that was tapped
+     */
+    async jumpToSentence(target) {
+      const time = this.canJumpToSentence ? this.readAlong.getSentenceTime(target) : null
+      if (time === null || this.$store.state.playerIsLoading) return
+      await this.$hapticsImpact()
+      this.seekToSentence(time + SEEK_MARGIN)
+    },
+    seekToSentence(time) {
+      this.readAlong?.followSeek(time)
+      AbsAudioPlayer.seek({ value: time })
+    },
+    /**
+     * Play the audio from the first sentence on the page
+     */
+    listenFromPage() {
+      const pageTime = this.readAlong?.getPageTime() ?? null
+      if (pageTime === null || this.$store.state.playerIsStartingPlayback) return
+
+      const startTime = pageTime + SEEK_MARGIN
+      if (this.isInPlayer) {
+        this.seekToSentence(startTime)
+        if (!this.$store.state.playerIsPlaying) AbsAudioPlayer.playPlayer()
+      } else {
+        // Downloaded books can't be cast
+        const useServerItem = !this.localLibraryItemId || (this.$store.state.isCasting && this.serverLibraryItemId)
+        const libraryItemId = useServerItem ? this.serverLibraryItemId : this.localLibraryItemId
+        this.$store.commit('setPlayerIsStartingPlayback', libraryItemId)
+        this.$eventBus.$emit('play-item', { libraryItemId, serverLibraryItemId: this.serverLibraryItemId, startTime })
+        this.readAlong.resumeFollowing()
       }
     },
     /**
@@ -385,6 +526,7 @@ export default {
         reader.rendition.display(displayCfi).then(() => {
           reader.rendition.display(displayCfi).then(() => {
             this.inittingDisplay = false
+            this.initReadAlong()
           })
         })
       })
@@ -432,6 +574,8 @@ export default {
     window.addEventListener('resize', this.screenOrientationChange)
   },
   beforeDestroy() {
+    clearInterval(this.readAlongInterval)
+    this.readAlong?.destroy()
     this.book?.destroy()
 
     if (screen.orientation) {

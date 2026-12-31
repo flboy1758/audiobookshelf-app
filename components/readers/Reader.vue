@@ -7,6 +7,9 @@
           <span class="material-symbols text-3xl text-fg">chevron_left</span>
         </button>
         <div class="flex-grow" />
+        <button v-if="isReadAlongAvailable" type="button" class="inline-flex mx-2" :aria-label="$strings.ButtonListenFromThisPage" @click.stop="clickListenFromPage">
+          <span class="material-symbols text-2xl text-fg">headphones</span>
+        </button>
         <button v-if="isComic || isEpub" type="button" class="inline-flex mx-2" @click.stop="clickTOCBtn">
           <span class="material-symbols text-2xl text-fg">format_list_bulleted</span>
         </button>
@@ -22,7 +25,22 @@
     </div>
 
     <!-- ereader -->
-    <component v-if="readerComponentName" ref="readerComponent" :is="readerComponentName" :url="ebookUrl" :library-item="selectedLibraryItem" :is-local="isLocal" :keep-progress="keepProgress" :showing-toolbar="showingToolbar" @touchstart="touchstart" @touchend="touchend" @loaded="readerLoaded" @hook:mounted="readerMounted" />
+    <component
+      v-if="readerComponentName"
+      ref="readerComponent"
+      :key="`${selectedLibraryItem.id}-${ebookUrl}`"
+      :is="readerComponentName"
+      :url="ebookUrl"
+      :library-item="selectedLibraryItem"
+      :is-local="isLocal"
+      :keep-progress="keepProgress"
+      :showing-toolbar="showingToolbar"
+      @touchstart="touchstart"
+      @touchend="touchend"
+      @loaded="readerLoaded"
+      @read-along-available="isReadAlongAvailable = true"
+      @hook:mounted="readerMounted"
+    />
 
     <!-- table of contents modal -->
     <modals-fullscreen-modal v-model="showTOCModal" :theme="ereaderTheme">
@@ -100,6 +118,12 @@
               </div>
               <ui-toggle-btns v-model="ereaderSettings.spread" name="spread" :items="spreadItems" @input="settingsUpdated" />
             </div>
+            <div v-if="isReadAlongAvailable" class="flex items-center mb-6">
+              <div class="w-32">
+                <p class="text-sm">{{ $strings.LabelHighlightSpokenText }}</p>
+              </div>
+              <ui-toggle-btns v-model="ereaderSettings.readAlongHighlight" name="read-along-highlight" :items="onOffToggleButtonItems" @input="settingsUpdated" />
+            </div>
             <div class="flex items-center mb-6">
               <div class="w-32">
                 <p class="text-sm">{{ $strings.LabelNavigateWithVolume }}</p>
@@ -130,6 +154,9 @@ import { Capacitor } from '@capacitor/core'
 import { VolumeButtons } from '@capacitor-community/volume-buttons'
 import { KeepAwake } from '@capacitor-community/keep-awake'
 
+// Longest time between the taps of a double tap
+const DOUBLE_TAP_MS = 300
+
 export default {
   data() {
     return {
@@ -139,10 +166,12 @@ export default {
       touchendY: 0,
       touchstartTime: 0,
       touchIdentifier: null,
+      tapTimeout: null,
       showingToolbar: false,
       showTOCModal: false,
       showSettingsModal: false,
       comicHasMetadata: false,
+      isReadAlongAvailable: false,
       chapters: [],
       isInittingWatchVolume: false,
       ereaderSettings: {
@@ -152,6 +181,7 @@ export default {
         lineSpacing: 115,
         spread: 'auto',
         textStroke: 0,
+        readAlongHighlight: true,
         navigateWithVolume: 'enabled',
         navigateWithVolumeWhilePlaying: false,
         keepScreenAwake: false
@@ -163,6 +193,7 @@ export default {
       handler(newVal) {
         if (newVal) {
           this.comicHasMetadata = false
+          this.isReadAlongAvailable = false
           this.registerListeners()
           this.hideToolbar()
         } else {
@@ -328,10 +359,12 @@ export default {
         return Capacitor.convertFileSrc(this.localContentUrl)
       }
 
+      // The audio in read-along epubs is left out because the audio player plays the tracks of the book
+      const query = this.isEpub ? '?noOverlayAudio=1' : ''
       if (this.ebookFileId) {
-        return `/api/items/${this.selectedLibraryItem.id}/ebook/${this.ebookFileId}`
+        return `/api/items/${this.selectedLibraryItem.id}/ebook/${this.ebookFileId}${query}`
       }
-      return `/api/items/${this.selectedLibraryItem.id}/ebook`
+      return `/api/items/${this.selectedLibraryItem.id}/ebook${query}`
     },
     isPlayerOpen() {
       return this.$store.getters['getIsPlayerOpen']
@@ -356,6 +389,7 @@ export default {
       this.$refs.readerComponent?.goToChapter(href)
     },
     readerMounted() {
+      this.isReadAlongAvailable = false
       if (this.isEpub) {
         this.loadEreaderSettings()
       }
@@ -364,6 +398,10 @@ export default {
       if (this.isComic) {
         this.comicHasMetadata = data.hasMetadata
       }
+    },
+    clickListenFromPage() {
+      this.hideToolbar()
+      this.$refs.readerComponent?.listenFromPage?.()
     },
     clickMetadataBtn() {
       this.$refs.readerComponent?.clickShowInfoMenu()
@@ -391,7 +429,30 @@ export default {
         this.$refs.readerComponent.prev()
       }
     },
-    handleGesture() {
+    /**
+     * Toggle the toolbar on a tap, or move the audio to the tapped sentence on a double tap.
+     * When a double tap is possible, the toolbar waits to see if a second tap follows.
+     *
+     * @param {Element} target
+     */
+    handleTap(target) {
+      if (this.tapTimeout) {
+        this.cancelTap()
+        this.$refs.readerComponent?.jumpToSentence?.(target)
+      } else if (this.$refs.readerComponent?.canJumpToSentence) {
+        this.tapTimeout = setTimeout(() => {
+          this.tapTimeout = null
+          this.toggleToolbar()
+        }, DOUBLE_TAP_MS)
+      } else {
+        this.toggleToolbar()
+      }
+    },
+    cancelTap() {
+      clearTimeout(this.tapTimeout)
+      this.tapTimeout = null
+    },
+    handleGesture(target) {
       // Touch must be less than 1s. Must be > 60px drag and X distance > Y distance
       const touchTimeMs = Date.now() - this.touchstartTime
       if (touchTimeMs >= 1000) {
@@ -405,11 +466,12 @@ export default {
         if (this.showSettingsModal) {
           this.showSettingsModal = false
         } else {
-          this.toggleToolbar()
+          this.handleTap(target)
         }
         return
       }
 
+      this.cancelTap()
       if (touchDistanceX < 60 || touchDistanceY > touchDistanceX) {
         return
       }
@@ -437,7 +499,7 @@ export default {
     },
     touchstart(e) {
       // Ignore rapid touch
-      if (this.touchstartTime && Date.now() - this.touchstartTime < 250) {
+      if (!this.tapTimeout && this.touchstartTime && Date.now() - this.touchstartTime < 250) {
         return
       }
 
@@ -453,7 +515,7 @@ export default {
 
       this.touchendX = e.changedTouches[0].screenX
       this.touchendY = e.changedTouches[0].screenY
-      this.handleGesture()
+      this.handleGesture(e.target)
     },
     closeEvt() {
       this.show = false
@@ -516,6 +578,7 @@ export default {
       this.initKeepScreenAwake()
     },
     unregisterListeners() {
+      this.cancelTap()
       this.$eventBus.$on('close-ebook', this.closeEvt)
       document.body.removeEventListener('touchstart', this.touchstart)
       document.body.removeEventListener('touchend', this.touchend)

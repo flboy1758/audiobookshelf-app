@@ -16,6 +16,11 @@
         <span class="material-symbols text-3xl" :class="coverBgIsLight && theme !== 'black' ? 'text-black' : ''" @click="castClick">{{ isCasting ? 'cast_connected' : 'cast' }}</span>
       </div>
 
+      <!-- Read button - opens the ebook of the audiobook that is playing -->
+      <div v-if="ebookLibraryItem" class="top-6 absolute cursor-pointer" :class="showCastBtn ? 'right-28' : 'right-16'">
+        <span role="button" :aria-label="$strings.ButtonRead" class="material-symbols text-3xl" :class="{ 'text-black text-opacity-75': coverBgIsLight && theme !== 'black' }" @click="clickReadBtn">auto_stories</span>
+      </div>
+
       <!-- Player options menu button -->
       <div class="top-6 right-4 absolute cursor-pointer">
         <span class="material-symbols text-3xl" :class="{ 'text-black text-opacity-75': coverBgIsLight && theme !== 'black' }" @click="showMoreMenuDialog = true">more_vert</span>
@@ -200,6 +205,9 @@ export default {
     },
     title(val) {
       if (this.titleMarquee) this.titleMarquee.init(val)
+    },
+    isLoading(val) {
+      this.$store.commit('setPlayerLoading', val)
     }
   },
   computed: {
@@ -316,6 +324,13 @@ export default {
     },
     localLibraryItem() {
       return this.playbackSession?.localLibraryItem || null
+    },
+    /**
+     * Library item to open in the reader. The downloaded item is preferred if it has the ebook
+     */
+    ebookLibraryItem() {
+      if (this.isPodcast) return null
+      return [this.localLibraryItem, this.libraryItem].find((libraryItem) => libraryItem?.media?.ebookFile) || null
     },
     localLibraryItemCoverSrc() {
       var localItemCover = this.localLibraryItem?.coverContentUrl || null
@@ -460,6 +475,15 @@ export default {
         return
       }
       AbsAudioPlayer.requestSession()
+    },
+    async clickReadBtn() {
+      await this.$hapticsImpact()
+      const { showReader, selectedLibraryItem, ereaderFileId } = this.$store.state
+      const isAlreadyOpen = showReader && !ereaderFileId && [this.localLibraryItem?.id, this.libraryItem?.id].includes(selectedLibraryItem?.id)
+      if (!isAlreadyOpen) {
+        this.$store.commit('showReader', { libraryItem: this.ebookLibraryItem, keepProgress: true })
+      }
+      this.collapseFullscreen()
     },
     clickContainer() {
       this.expandToFullscreen()
@@ -884,6 +908,7 @@ export default {
 
       this.isEnded = false
       this.isLoading = true
+      this.$store.commit('setPlayerLoading', true)
       this.syncStatus = 0
       this.$store.commit('setPlaybackSession', this.playbackSession)
 

@@ -40,9 +40,14 @@ data class DownloadItemPart(
   @JsonIgnore var retryCount: Int = 0,
   @JsonIgnore var authRetryCount: Int = 0,
   @JsonIgnore var waitingForSpace: Boolean = false,
-  @JsonIgnore var reusedExistingFile: Boolean = false
+  @JsonIgnore var reusedExistingFile: Boolean = false,
+  /** The server has responded, so [fileSize] is what it sends and not only the size in the metadata */
+  @JsonIgnore var serverSizeResolved: Boolean = false
 ) {
   companion object {
+    /** Asks the server to leave out the audio in a read-along epub. Servers without support send the whole file. */
+    const val NO_OVERLAY_AUDIO_QUERY = "?noOverlayAudio=1"
+
     fun make(downloadItemId:String, filename:String, fileSize: Long, destinationFile: File, finalDestinationFile: File, subfolder:String, serverPath:String, localFolder: LocalFolder, ebookFile: EBookFile?, audioTrack: AudioTrack?, episode: PodcastEpisode?) :DownloadItemPart {
       val destinationUri = Uri.fromFile(destinationFile)
       val finalDestinationUri = Uri.fromFile(finalDestinationFile)

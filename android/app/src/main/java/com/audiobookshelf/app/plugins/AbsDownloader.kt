@@ -187,7 +187,9 @@ class AbsDownloader : Plugin() {
       val book = libraryItem.media as Book
       book.ebookFile?.let { ebookFile ->
         val fileSize = ebookFile.metadata?.size ?: 0
-        val serverPath = "/api/items/${libraryItem.id}/file/${ebookFile.ino}/download"
+        // The audio in read-along epubs is left out because it is downloaded with the tracks
+        val query = if (ebookFile.ebookFormat == "epub" && tracks.isNotEmpty()) DownloadItemPart.NO_OVERLAY_AUDIO_QUERY else ""
+        val serverPath = "/api/items/${libraryItem.id}/file/${ebookFile.ino}/download$query"
         val destinationFilename = getFilenameFromRelPath(ebookFile.metadata?.relPath ?: "")
         val finalDestinationFile = File("$itemFolderPath/$destinationFilename")
         val destinationFile = File("$tempFolderPath/$destinationFilename.part")

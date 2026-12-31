@@ -403,7 +403,10 @@ public class AbsDownloader: CAPPlugin, CAPBridgedPlugin, URLSessionDownloadDeleg
     
     private func startLibraryItemEbookDownload(downloadItemId: String, item: LibraryItem, ebookFile: EBookFile) throws -> DownloadItemPartTask {
         let filename = ebookFile.metadata?.filename ?? "ebook.\(ebookFile.ebookFormat)"
-        let serverPath = "/api/items/\(item.id)/file/\(ebookFile.ino)/download"
+        // The audio in read-along epubs is left out because it is downloaded with the tracks
+        let hasTracks = (item.media?.tracks.count ?? 0) > 0
+        let query = ebookFile.ebookFormat == "epub" && hasTracks ? "?noOverlayAudio=1" : ""
+        let serverPath = "/api/items/\(item.id)/file/\(ebookFile.ino)/download\(query)"
         let itemDirectory = try createLibraryItemFileDirectory(item: item)
         let localUrl = "\(itemDirectory)/\(filename)"
 

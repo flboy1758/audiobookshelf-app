@@ -93,7 +93,7 @@ class InternalDownloadManager(
                               response.header("Content-Range")
                                       ?.removePrefix("bytes */")
                                       ?.toLongOrNull()
-                      if (serverSize != null) progressCallback.onSizeResolved(serverSize)
+                      if (serverSize != null && !progressCallback.onSizeResolved(serverSize)) return
                       if (serverSize != null && existingBytes == serverSize) {
                         progressCallback.onProgress(existingBytes, 100L)
                         AbsLogger.info(tag, "Download completed for ${destinationFile.name} ($existingBytes bytes)")
@@ -130,7 +130,7 @@ class InternalDownloadManager(
                     val serverSize =
                             if (append) contentRangeTotal(response)
                             else responseLength.takeIf { it >= 0L }
-                    if (serverSize != null) progressCallback.onSizeResolved(serverSize)
+                    if (!progressCallback.onSizeResolved(serverSize)) return
                     val totalLength =
                             serverSize ?: if (expectedSize > 0L) expectedSize else 0L
 

@@ -31,7 +31,9 @@ class AbsAudioPlayerWeb extends WebPlugin {
     return this.audioTracks[this.currentTrackIndex]
   }
   get playerCurrentTime() {
-    return this.player ? this.player.currentTime : 0
+    if (!this.player) return 0
+    // currentTime is not set until the track has loaded
+    return this.player.readyState ? this.player.currentTime : this.trackStartTime
   }
   get currentTrackStartOffset() {
     return this.currentTrack ? this.currentTrack.startOffset : 0
